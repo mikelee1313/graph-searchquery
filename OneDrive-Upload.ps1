@@ -7,6 +7,8 @@
     a single file or a folder of files using Microsoft Graph. OneDrive uploads preserve
     subfolders, including empty folders, and skip existing files rather than replacing them.
     SharePoint uploads retain their existing non-recursive, replace-existing behavior.
+    Displays the OneDrive root URL and, on folder resolution errors, the parent folder URL
+    when returned by Microsoft Graph.
 
     Requires an app registration with Microsoft Graph application permission
     Sites.ReadWrite.All and admin consent. The OneDrive must already be provisioned.
@@ -493,7 +495,7 @@ try {
             $properties = ($child.PSObject.Properties.Name | Sort-Object) -join ', '
             throw "Destination item '$Name' has no folder metadata in the Microsoft Graph response. Returned properties: $properties"
         }
-        return $child.id
+        return $child
     }
     #endregion Helper Functions
 
@@ -547,15 +549,35 @@ try {
         if ([string]::IsNullOrWhiteSpace($Root.id)) {
             throw "Graph did not return the OneDrive root folder ID."
         }
-        $FolderIds = @{}
+        $RootWebUrl = if (-not [string]::IsNullOrWhiteSpace($Root.webUrl)) { $Root.webUrl } else { $Drive.webUrl }
+        if ([string]::IsNullOrWhiteSpace($RootWebUrl)) {
+            Write-Warning "Microsoft Graph did not return a OneDrive root URL."
+        }
+        else {
+            Write-Host "OneDrive root URL: $RootWebUrl" -ForegroundColor Cyan
+        }
+        $FolderItems = @{}
         if (-not [string]::IsNullOrWhiteSpace($SourceFolder)) {
-            $FolderIds[$SourceFolder.TrimEnd('\')] = $Root.id
+            $FolderItems[$SourceFolder.TrimEnd('\')] = [pscustomobject]@{ id = $Root.id; webUrl = $RootWebUrl }
             foreach ($folder in $FoldersToCreate) {
                 $parentPath = $folder.Parent.FullName.TrimEnd('\')
-                if (-not $FolderIds.ContainsKey($parentPath)) {
+                if (-not $FolderItems.ContainsKey($parentPath)) {
                     throw "Destination parent folder was not resolved for '$($folder.FullName)'."
                 }
-                $FolderIds[$folder.FullName.TrimEnd('\')] = Get-OrCreateDriveFolder -ParentId $FolderIds[$parentPath] -Name $folder.Name
+                $parentFolder = $FolderItems[$parentPath]
+                try {
+                    $FolderItems[$folder.FullName.TrimEnd('\')] = Get-OrCreateDriveFolder -ParentId $parentFolder.id -Name $folder.Name
+                }
+                catch {
+                    if ([string]::IsNullOrWhiteSpace($parentFolder.webUrl)) {
+                        Write-Warning "Microsoft Graph did not return a URL for the destination parent folder. Check the OneDrive root URL above."
+                    }
+                    else {
+                        Write-Host "Destination parent folder URL: $($parentFolder.webUrl)" -ForegroundColor Yellow
+                    }
+                    Write-Host "Destination item name: $($folder.Name)" -ForegroundColor Yellow
+                    throw
+                }
             }
         }
       }
@@ -614,10 +636,10 @@ try {
                 $ParentId = $Root.id
                 if (-not [string]::IsNullOrWhiteSpace($SourceFolder)) {
                     $parentPath = $FileInfo.Directory.FullName.TrimEnd('\')
-                    if (-not $FolderIds.ContainsKey($parentPath)) {
+                    if (-not $FolderItems.ContainsKey($parentPath)) {
                         throw "Destination parent folder was not resolved for '$FileToUpload'."
                     }
-                    $ParentId = $FolderIds[$parentPath]
+                    $ParentId = $FolderItems[$parentPath].id
                 }
 
                 $existing = Get-DriveChild -ParentId $ParentId -Name $FileName
