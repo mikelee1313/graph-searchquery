@@ -50,7 +50,7 @@
 
 .NOTES
     Author: Mike Lee
-    Date: 05/26/26
+    Date: 12/28/26
     Version: 1.0
     - Does not require Microsoft Graph PowerShell SDK for authentication
     - Requires an app with Sites.ReadWrite.All permission
@@ -481,6 +481,27 @@ try {
     catch {
         Write-Host "Authentication failed:" -ForegroundColor Red
         Write-Host $_.Exception.Message -ForegroundColor Red
+        $errorDetails = $_.ErrorDetails.Message
+        if ([string]::IsNullOrWhiteSpace($errorDetails) -and $_.Exception.Response -and $_.Exception.Response.PSObject.Methods['GetResponseStream']) {
+            try {
+                $stream = $_.Exception.Response.GetResponseStream()
+                if ($null -ne $stream) {
+                    $reader = [System.IO.StreamReader]::new($stream)
+                    try {
+                        $errorDetails = $reader.ReadToEnd()
+                    }
+                    finally {
+                        $reader.Dispose()
+                    }
+                }
+            }
+            catch {
+                Write-Warning "Could not read the authentication error response: $($_.Exception.Message)"
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($errorDetails)) {
+            Write-Host "Authentication response: $errorDetails" -ForegroundColor Red
+        }
         throw
     }
     #endregion Authentication
