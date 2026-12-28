@@ -449,6 +449,7 @@ try {
     function Get-OrCreateDriveFolder {
         param ([string]$ParentId, [string]$Name)
 
+        $responseStage = 'folder lookup'
         $child = Get-DriveChild -ParentId $ParentId -Name $Name
         if ($null -eq $child) {
             $body = @{
@@ -457,18 +458,30 @@ try {
                 "@microsoft.graph.conflictBehavior" = "fail"
             } | ConvertTo-Json
             try {
+                $responseStage = 'folder creation'
                 $child = Invoke-GraphRequestWithThrottleHandling -Uri "https://graph.microsoft.com/v1.0/drives/$DriveId/items/$ParentId/children" -Method POST -Body $body
             }
             catch {
                 if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 409) {
                     throw
                 }
+                $responseStage = 'lookup after a creation conflict'
                 $child = Get-DriveChild -ParentId $ParentId -Name $Name
                 if ($null -eq $child) { throw }
             }
+            if ($responseStage -eq 'folder creation' -and ($null -eq $child -or [string]::IsNullOrWhiteSpace($child.id))) {
+                Write-Warning "Folder creation for '$Name' returned incomplete metadata; looking it up again."
+                $responseStage = 'lookup after folder creation'
+                $child = Get-DriveChild -ParentId $ParentId -Name $Name
+            }
+        }
+        if ($null -eq $child) {
+            throw "Destination item '$Name' was not found during $responseStage."
         }
         if ([string]::IsNullOrWhiteSpace($child.id)) {
-            throw "Destination item '$Name' has no ID in the Microsoft Graph response."
+            $responseType = $child.GetType().FullName
+            $properties = ($child.PSObject.Properties.Name | Sort-Object) -join ', '
+            throw "Destination item '$Name' has no ID during $responseStage. Response type: $responseType. Returned properties: $properties"
         }
         if ($null -ne $child.remoteItem) {
             throw "Destination item '$Name' is a shortcut or remote item. The script will not upload into a location outside the user's OneDrive."
