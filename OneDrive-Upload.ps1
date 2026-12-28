@@ -9,6 +9,9 @@
     SharePoint uploads retain their existing non-recursive, replace-existing behavior.
     Displays the OneDrive root URL and, on folder resolution errors, the parent folder URL
     when returned by Microsoft Graph.
+    If a destination folder has no ID, skips its source subtree and appends the skipped
+    folders and files to spo-upload-errors.log beside the script. Other files continue.
+    A run with skipped subtrees exits with an error so incomplete uploads are detectable.
 
     Requires an app registration with Microsoft Graph application permission
     Sites.ReadWrite.All and admin consent. The OneDrive must already be provisioned.
@@ -46,6 +49,9 @@
 .PARAMETER OneDriveUser
     The user's UPN (e.g., user@contoso.com) or Entra user ID. Files are placed
     at the root of this user's OneDrive, preserving the source folder's contents.
+
+.PARAMETER ErrorLogPath
+    Path to the log for folders and files skipped because a destination folder has no ID.
 
 .EXAMPLE
     PS> .\spo-upload.ps1
@@ -87,6 +93,9 @@ $MaxRetries = 10
 $InitialBackoffSec = 3
 $RequestTimeoutSec = 300
 
+# Log for skipped OneDrive folders and files
+$ErrorLogPath = Join-Path $PSScriptRoot "spo-upload-errors.log"
+
 # Source - provide either a single file path or a folder path (not both)
 $SourceFile = ""        # Full path to a single file (e.g., "C:\Reports\report.xlsx"). Leave blank to use SourceFolder.
 $SourceFolder = ""        # Full path to a folder of files (e.g., "C:\Reports"). Leave blank to use SourceFile.
@@ -122,6 +131,10 @@ try {
     if ($DestinationType -eq 'SharePoint' -and ([string]::IsNullOrWhiteSpace($UploadSite) -or [string]::IsNullOrWhiteSpace($UploadLibrary))) {
         throw "UploadSite and UploadLibrary must be configured."
     }
+    if ([string]::IsNullOrWhiteSpace($ErrorLogPath)) {
+        throw "ErrorLogPath must be configured."
+    }
+    $ErrorLogPath = [System.IO.Path]::GetFullPath($ErrorLogPath)
 
     # Build the list of files to upload
     $FilesToUpload = @()
@@ -130,6 +143,9 @@ try {
             throw "SourceFile not found: $SourceFile"
         }
         $FilesToUpload = @((Get-Item -LiteralPath $SourceFile -ErrorAction Stop).FullName)
+        if ([string]::Equals($FilesToUpload[0], $ErrorLogPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "SourceFile cannot be the upload error log: $ErrorLogPath"
+        }
     }
     else {
         if (-not (Test-Path -LiteralPath $SourceFolder -PathType Container)) {
@@ -143,10 +159,10 @@ try {
                 throw "SourceFolder contains a linked directory or directory reparse point. Remove it from the source before uploading: $($Links[0].FullName)"
             }
             $FoldersToCreate = @($SourceItems | Where-Object { $_.PSIsContainer } | Sort-Object { $_.FullName.Length })
-            $FilesToUpload = @($SourceItems | Where-Object { -not $_.PSIsContainer } | Select-Object -ExpandProperty FullName)
+            $FilesToUpload = @($SourceItems | Where-Object { -not $_.PSIsContainer -and -not [string]::Equals($_.FullName, $ErrorLogPath, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -ExpandProperty FullName)
         }
         else {
-            $FilesToUpload = @(Get-ChildItem -LiteralPath $SourceFolder -File -ErrorAction Stop | Select-Object -ExpandProperty FullName)
+            $FilesToUpload = @(Get-ChildItem -LiteralPath $SourceFolder -File -ErrorAction Stop | Where-Object { -not [string]::Equals($_.FullName, $ErrorLogPath, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -ExpandProperty FullName)
         }
         if ($FilesToUpload.Count -eq 0 -and ($DestinationType -ne 'OneDrive' -or $FoldersToCreate.Count -eq 0)) {
             throw "No files found in folder: $SourceFolder"
@@ -448,6 +464,13 @@ try {
         }
     }
 
+    function Write-UploadLog {
+        param ([string]$Message)
+
+        $entry = "$(Get-Date -Format o) | OneDrive user: $OneDriveUser | $Message"
+        Add-Content -LiteralPath $ErrorLogPath -Value $entry -Encoding UTF8 -ErrorAction Stop
+    }
+
     function Get-OrCreateDriveFolder {
         param ([string]$ParentId, [string]$Name)
 
@@ -483,7 +506,10 @@ try {
         if ([string]::IsNullOrWhiteSpace($child.id)) {
             $responseType = $child.GetType().FullName
             $properties = ($child.PSObject.Properties.Name | Sort-Object) -join ', '
-            throw "Destination item '$Name' has no ID during $responseStage. Response type: $responseType. Returned properties: $properties"
+            $errorMessage = "Destination item '$Name' has no ID during $responseStage. Response type: $responseType. Returned properties: $properties"
+            $exception = [System.InvalidOperationException]::new($errorMessage)
+            $exception.Data['MissingDestinationFolderId'] = $true
+            throw $exception
         }
         if ($null -ne $child.remoteItem) {
             throw "Destination item '$Name' is a shortcut or remote item. The script will not upload into a location outside the user's OneDrive."
@@ -557,18 +583,33 @@ try {
             Write-Host "OneDrive root URL: $RootWebUrl" -ForegroundColor Cyan
         }
         $FolderItems = @{}
+        $SkippedFolderPaths = @{}
         if (-not [string]::IsNullOrWhiteSpace($SourceFolder)) {
             $FolderItems[$SourceFolder.TrimEnd('\')] = [pscustomobject]@{ id = $Root.id; webUrl = $RootWebUrl }
             foreach ($folder in $FoldersToCreate) {
                 $parentPath = $folder.Parent.FullName.TrimEnd('\')
+                $folderPath = $folder.FullName.TrimEnd('\')
+                if ($SkippedFolderPaths.ContainsKey($parentPath)) {
+                    Write-UploadLog "Skipped descendant folder: $($folder.FullName) | An ancestor has no destination folder ID."
+                    $SkippedFolderPaths[$folderPath] = $true
+                    continue
+                }
                 if (-not $FolderItems.ContainsKey($parentPath)) {
                     throw "Destination parent folder was not resolved for '$($folder.FullName)'."
                 }
                 $parentFolder = $FolderItems[$parentPath]
                 try {
-                    $FolderItems[$folder.FullName.TrimEnd('\')] = Get-OrCreateDriveFolder -ParentId $parentFolder.id -Name $folder.Name
+                    $FolderItems[$folderPath] = Get-OrCreateDriveFolder -ParentId $parentFolder.id -Name $folder.Name
                 }
                 catch {
+                    if ($_.Exception.Data['MissingDestinationFolderId'] -eq $true) {
+                        $reason = $_.Exception.Message
+                        $parentUrl = if ([string]::IsNullOrWhiteSpace($parentFolder.webUrl)) { '(not returned by Graph)' } else { $parentFolder.webUrl }
+                        Write-UploadLog "Skipped folder and its subtree: $($folder.FullName) | Destination parent URL: $parentUrl | $reason"
+                        $SkippedFolderPaths[$folderPath] = $true
+                        Write-Warning "Skipping folder '$($folder.FullName)' and its subtree: $reason"
+                        continue
+                    }
                     if ([string]::IsNullOrWhiteSpace($parentFolder.webUrl)) {
                         Write-Warning "Microsoft Graph did not return a URL for the destination parent folder. Check the OneDrive root URL above."
                     }
@@ -620,8 +661,18 @@ try {
     $SuccessCount = 0
     $FailCount = 0
     $SkipCount = 0
+    $SkippedUnresolvedFiles = 0
 
     foreach ($FileToUpload in $FilesToUpload) {
+        if ($DestinationType -eq 'OneDrive' -and -not [string]::IsNullOrWhiteSpace($SourceFolder)) {
+            $sourceParent = [System.IO.Path]::GetDirectoryName($FileToUpload).TrimEnd('\')
+            if ($SkippedFolderPaths.ContainsKey($sourceParent)) {
+                Write-UploadLog "Skipped file: $FileToUpload | Its destination folder could not be resolved."
+                Write-Warning "Skipping file '$FileToUpload': its destination folder could not be resolved."
+                $SkippedUnresolvedFiles++
+                continue
+            }
+        }
         $FileName = Split-Path $FileToUpload -Leaf
         $EncodedFileName = [uri]::EscapeDataString($FileName)
 
@@ -750,10 +801,14 @@ try {
 
     Write-Host ""
     Write-Host "=========================================================="
-    Write-Host "Upload complete: $SuccessCount succeeded, $SkipCount skipped, $FailCount failed." -ForegroundColor $(if ($FailCount -eq 0) { 'Green' } else { 'Yellow' })
+    $summaryColor = if ($FailCount -eq 0 -and ($DestinationType -ne 'OneDrive' -or $SkippedFolderPaths.Count -eq 0)) { 'Green' } else { 'Yellow' }
+    Write-Host "Upload complete: $SuccessCount succeeded, $SkipCount skipped, $FailCount failed." -ForegroundColor $summaryColor
+    if ($DestinationType -eq 'OneDrive' -and $SkippedFolderPaths.Count -gt 0) {
+        Write-Host "Unresolved destinations: $($SkippedFolderPaths.Count) folder(s) and $SkippedUnresolvedFiles file(s) skipped. Log: $ErrorLogPath" -ForegroundColor Yellow
+    }
     Write-Host "=========================================================="
-    if ($FailCount -gt 0) {
-        throw "One or more files failed to upload."
+    if ($FailCount -gt 0 -or ($DestinationType -eq 'OneDrive' -and $SkippedFolderPaths.Count -gt 0)) {
+        throw "One or more files failed or destination folders were skipped."
     }
     #endregion Destination and Upload
 
