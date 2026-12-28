@@ -50,7 +50,7 @@
 
 .NOTES
     Author: Mike Lee
-    Date: 12/28/26
+    Date: 05/26/26
     Version: 1.0
     - Does not require Microsoft Graph PowerShell SDK for authentication
     - Requires an app with Sites.ReadWrite.All permission
@@ -467,8 +467,18 @@ try {
                 if ($null -eq $child) { throw }
             }
         }
-        if ($null -eq $child.folder -or [string]::IsNullOrWhiteSpace($child.id)) {
-            throw "Destination item '$Name' is not a folder or has no ID."
+        if ([string]::IsNullOrWhiteSpace($child.id)) {
+            throw "Destination item '$Name' has no ID in the Microsoft Graph response."
+        }
+        if ($null -ne $child.remoteItem) {
+            throw "Destination item '$Name' is a shortcut or remote item. The script will not upload into a location outside the user's OneDrive."
+        }
+        if ($null -eq $child.folder) {
+            if ($null -ne $child.file) {
+                throw "Destination item '$Name' is a file, but the source requires a folder with that name."
+            }
+            $properties = ($child.PSObject.Properties.Name | Sort-Object) -join ', '
+            throw "Destination item '$Name' has no folder metadata in the Microsoft Graph response. Returned properties: $properties"
         }
         return $child.id
     }
